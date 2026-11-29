@@ -18,23 +18,36 @@ topology:
       image: ghcr.io/hellt/network-multitool
       network-mode: none
       exec:
-        - ip address add 10.18.0.3/22 dev eth1
-        - ip route add default via 10.18.0.1  # gateway: core-sw Vlan100 
+        - udhcpc -i eth1 -b 
     guest-kali:
       kind: linux
       image: ghcr.io/hellt/network-multitool
       network-mode: none
       exec:
-        - ip address add 10.19.64.34/27 dev eth1
-        - ip route add default via 10.19.64.33  # gateway: core-sw Vlan10
+        - udhcpc -i eth1 -b
     user-pc1:
       kind: linux
       image: ghcr.io/hellt/network-multitool
       network-mode: none             # no management interface (decision 17)
       exec:
-        - ip address add 10.18.0.2/22 dev eth1   # temporary, until DHCP (topic 4)
-        - ip route add default via 10.18.0.1   # gateway: core-sw Vlan100
-    
+        - udhcpc -i eth1 -b
+    guest-pc1:
+      kind: linux
+      image: ghcr.io/hellt/network-multitool
+      network-mode: none             # no management interface (decision 17)
+      exec:
+        - udhcpc -i eth1 -b
+    br-srv:
+      kind: bridge
+    srv-dns:
+      kind: linux
+      image: p1-srv-dns:1.0
+      network-mode: none
+      binds:
+        - ../configs/srv-dns/dnsmasq.conf:/etc/dnsmasq.conf:ro
+      exec:
+        - ip address add 10.19.64.66/28 dev eth1
+        - ip route add default via 10.19.64.65  # gateway: core-sw Et3
 
   links:
     - endpoints: ["core-sw:eth1", "acc-sw1:eth1"]    # link 1: trunk
@@ -43,3 +56,6 @@ topology:
     - endpoints: ["core-sw:eth2", "acc-sw2:eth1"]
     - endpoints: ["acc-sw1:eth2", "acc-sw2:eth2"]
     - endpoints: ["acc-sw2:eth3", "user-pc2:eth1"]
+    - endpoints: ["core-sw:eth3", "br-srv:core-sw-eth3"]
+    - endpoints: ["srv-dns:eth1", "br-srv:srv-dns-eth1"]
+    - endpoints: ["acc-sw2:eth4", "guest-pc1:eth1"]

@@ -6,7 +6,7 @@ Goal: network segmentation with two firewalls, site-to-site and remote-access VP
 **Built with:** containerlab, Arista cEOS, OPNsense, FortiGate VM, KVM.
 
 ## Status
-Phase 1 (HQ core) in progress: VLANs, STP and inter-VLAN routing done. Target for v1.0: February 2027.
+Phase 1 (HQ core) in progress: VLANs, STP, inter-VLAN routing, DHCP relay and the rogue DHCP defence done. Target for v1.0: February 2027.
 
 ## Repository layout
 - `topology/`: lab topology, bridge script, VM definitions
@@ -14,4 +14,4 @@ Phase 1 (HQ core) in progress: VLANs, STP and inter-VLAN routing done. Target fo
 - `configs/`: device configurations and backups
 - `automation/`: Ansible playbooks and tests
 - `docs/`: design, IP plan, test plan and reports
-- `captures/`: Wireshark captures
+- `captures/`: Wireshark captures, indexed in `captures/README.md`

@@ -143,3 +143,84 @@ Retest after the fix (26 Nov, all passed):
 - Routing looks at the destination, NAT at the source: Leak 2's packets were forwarded, but never translated.
 - Change the management path in a safe order: services in the new VRF first, then move the interface.
 - A router lowers the TTL when it forwards a packet, not when the packet is for itself: 64 = core-sw answered, 63 = forwarded once.
+
+## Topic 4: DHCP relay and rogue DHCP (27–29 Nov)
+
+### What was built
+- Server zone 10.19.64.64/28 on the host bridge `br-srv`: core-sw Ethernet3 is a routed port with 10.19.64.65/28 (the zone's gateway in Phase 1), and srv-dns is 10.19.64.66.
+- srv-dns: a small custom image, `p1-srv-dns:1.0` (Alpine 3.24 + dnsmasq, 8.92 MB), because the host image has no dnsmasq and the lab has no Internet to install it. Two pools: USERS 10.18.0.2–10.18.3.224 (24 h, router 10.18.0.1) and GUEST 10.19.64.34–10.19.64.62 (2 h, router 10.19.64.33). The config lives in the repo (`configs/srv-dns/dnsmasq.conf`) and is mounted read-only.
+- DHCP relay on core-sw: `ip helper-address 10.19.64.66` under Vlan100 and Vlan10.
+- All hosts on DHCP (`udhcpc -i eth1 -b` in the clab file), and a fourth host, guest-pc1 on acc-sw2 Ethernet4 (VLAN 10), as the victim for the rogue DHCP test.
+- Rogue DHCP defence: the ingress ACL `DHCP_ROGUE` on every host port of acc-sw1 and acc-sw2.
+- Details in `docs/lld.md` sections 7 and 8. Every capture is indexed in `captures/README.md`.
+
+### Tests and predictions: the relay (28 Nov)
+Predictions were written the day before (DHCP exercises) and checked in two captures taken at the same time: point 2 = core-sw Ethernet1 (trunk to acc-sw1), point 3 = core-sw Ethernet3 (to srv-dns). Both were started before `ip helper-address`.
+
+| Test | Prediction | Result |
+|---|---|---|
+| Discovers sent before the helper existed | No answer: core-sw drops a broadcast that no service on its SVI wants | As expected: repeated Discovers, no Offer |
+| P1: IP source of the relayed Discover at point 3 | 10.18.0.1, the SVI where the broadcast arrived | Correct: 10.18.0.1 for VLAN 100, 10.19.64.33 for VLAN 10 |
+| P2: its TTL | 64: the relay builds a new packet | Correct: 64 |
+| P3: IP source of the relayed Offer at point 2 | 10.18.0.1 | Correct: 10.18.0.1, TTL 64 |
+| P4: the clients' broadcast flag | No guess | 0: the relay sends the Offer unicast to yiaddr at the chaddr MAC |
+| Leases | The right pool and gateway on each host | user-pc1 10.18.2.180/22, guest-kali 10.19.64.57/27, user-pc2 in 10.18.0.0/22, each with `default via` its SVI |
+| guest-kali's renewal at 50 % (2-minute test lease) | Unicast to 10.19.64.66, routed, giaddr 0.0.0.0 | Correct: TTL 63 at point 3; its ACK came back routed (TTL 63 at point 2) |
+| `nmap` from guest-kali, ports 22, 80, 443, 830, 6030 and 8080 on 10.19.64.65, 10.19.64.33 and 10.18.0.1 | Nothing open on core-sw's new address | Nothing open |
+| UDP ports of the relayed packets (read 29 Nov) | — | 67 → 67 between core-sw and srv-dns, both ways; 67 → 68 from core-sw to the client |
+
+### Security analysis: a rogue DHCP server (29 Nov)
+- **Setup:** the rogue is BusyBox `udhcpd` 1.31.1 on guest-kali (acc-sw1 Ethernet4, 10.19.64.59), range .60–.62, with `opt router 10.19.64.59`: its own address as the gateway. The victim, guest-pc1, is on the other access switch (acc-sw2 Ethernet4), so the rogue's answers must cross both trunks and core-sw: "same VLAN" doesn't mean "same switch". Capture on core-sw Ethernet2, the trunk to acc-sw2.
+- **The race:** both servers check an address before offering it. udhcpd sends an ARP request and waits up to 2 s (it sits on the clients' link). dnsmasq pings and waits about 3 s (srv-dns is on another subnet, so its ping is routed by core-sw). For a client srv-dns doesn't know, the rogue answers about 1 s earlier. A client that holds a lease would get srv-dns's answer at once, without a ping, so guest-pc1 released its lease first.
+- **Prediction:** a ladder of 8 packets (Release, Discover, srv-dns's ping, the rogue's ARP, the rogue's Offer, Request, the rogue's ACK, srv-dns's Offer), written before the capture. All 8 appeared. The wrong fields: the rogue's Offer and ACK were predicted unicast and were broadcast, and the ACK came 14 ms after the Request, not at 5 s.
+
+| Time (s) | Packet (`captures/p1-dhcp-rogue-attack.pcap`) |
+|---|---|
+| 0.000 | Release: guest-pc1 gives back 10.19.64.57 (routed to srv-dns) |
+| 2.020 | Discover, broadcast; asks for .57 again in option 50 |
+| 2.021 | srv-dns's ping to .57, routed by core-sw (TTL 63) |
+| 2.022 | The rogue's ARP: who has 10.19.64.62? tell 10.19.64.59 |
+| 4.038 | The rogue's Offer: .62, gateway .59, lease 600 s (2.016 s after its ARP) |
+| 4.053 | Request with option 54 = 10.19.64.59 |
+| 4.067 | The rogue's ACK |
+| 5.026 | srv-dns's Offer through the relay (3.005 s after its ping): too late |
+
+- **Result:** guest-pc1 got 10.19.64.62/27 with `default via 10.19.64.59`.
+- **Man in the middle:** with forwarding on and ICMP redirects off on guest-kali, guest-pc1's ping to 10.18.0.1 got 3/3 replies, `ttl=64`, about 2 ms. tcpdump on guest-kali showed each request twice (in from guest-pc1 with TTL 64, out to core-sw with TTL 63, same IP ID) and no replies: core-sw sends them straight to guest-pc1, which is in its connected subnet. The victim notices nothing; its only clue is its gateway's MAC in `ip neigh`, which is guest-kali's, not core-sw's. Predictions: the pings work (correct); two lines per ping and no replies (correct); `ttl=63` (wrong: the ping shows the reply's TTL, and core-sw creates the reply, so 64).
+- Once caught, the victim kept renewing with the rogue by unicast every 300 s (half of the rogue's 600 s lease). srv-dns never got a chance.
+- **The fix:** the ingress ACL `DHCP_ROGUE` on every host port (`docs/lld.md` section 8). The first draft applied it `out`, which would also have dropped srv-dns's answers: they use the same ports (67 → 68). The real and the rogue answers differ only in where they enter the network.
+- **Prove again:** the same attack, captured as `captures/p1-dhcp-rogue-blocked.pcap`.
+
+| Check | Result |
+|---|---|
+| udhcpd's log | `sending OFFER to 10.19.64.62`, and no ACK after it |
+| core-sw Ethernet2 | No frame from guest-kali: its Offer was dropped at acc-sw1 Ethernet4, on the way in |
+| guest-pc1 | 10.19.64.62 from srv-dns (it asked for its last address), `default via 10.19.64.33` |
+| acc-sw1's deny counter (second run, with `counters per-entry`) | Rose |
+| DHCP for normal clients | Still works through a filtered port (guest-pc1's lease) |
+
+- In that run udhcpd sent no ARP first. ARP isn't IP, so the ACL would have let it through and the capture would show it. It most likely reused the address it had leased to guest-pc1 and answered at once, about 3 s before srv-dns: the ACL decided, not the timing.
+- **Two "what if" cases (answered 29 Nov):** a client that renews normally sends a unicast to its own server, so the rogue never sees it: a rogue only catches clients that broadcast (new devices, reboots, releases, rebinds). And `no-ping` on srv-dns would win this race, but it isn't a fix: the attacker can shorten his own check (`udhcpd -a 0`).
+
+### Observations
+- dnsmasq's ping check makes a queue: 24 DHCP packets and about 9 s for 3 leases on 28 Nov (point 3), first Offer 3.03 s after the first Discover. udhcpc resends after 3 s with the same xid, and dnsmasq answers every copy; the client keeps the first answer.
+- A ping is a weaker check than ARP: a host firewall can drop a ping, not ARP. And dnsmasq's ping trusts core-sw's ARP table: on 29 Nov core-sw sent the ping for .57 straight to guest-pc1's old MAC, without asking.
+- BusyBox udhcpd broadcasts its Offer and ACK (ff:ff:ff:ff:ff:ff, 255.255.255.255) to a client that has no address yet, even with broadcast flag 0; the relay on core-sw unicasts. Flag 0 allows a unicast answer, it doesn't require one.
+- The host containers forward IP packets (`net.ipv4.ip_forward = 1`). srv-dns's late Offer for .57 reached guest-pc1 after it had switched to .62, so guest-pc1 tried to route it: three ARPs for .57, an ICMP Redirect to 10.19.64.33, then Host unreachable (`p1-dhcp-rogue-attack.pcap`, frames 9–15).
+- A client asks for its last address in its Discover (option 50), and srv-dns gave it back each time it was free (.57, then .62).
+- cEOS-lab enforces an IPv4 ACL on a Layer 2 port (ingress). This was the open question from the 11 Nov ACL test, which only used routed ports.
+
+### Problems and fixes
+- The first deploy with srv-dns failed ("Failed to verify bind path") after the old lab had been destroyed, so the lab stayed down: `dnsmasq.conf` had been created in `images/srv-dns/`, and the clab file mounts it from `configs/srv-dns/`. `images/<node>/` holds what builds the image; `configs/<node>/` holds the files mounted at run time. Check that every `binds` path exists before a `destroy`.
+- Caught in review before deploying: `binds:` (not `bind:`), `udhcpc` (not `udhcp`), and the dnsmasq lease `24h` (not `24hr`, which stops dnsmasq from starting).
+- EOS: `ping -c 2` is Linux syntax (EOS uses `ping <ip> repeat 2`); `ip address` typed before `no switchport` is ignored with a warning; `switchport access vlan10` without the space is invalid.
+- acc-sw2 Ethernet4, a new host port, first got only its VLAN lines; PortFast and BPDU Guard were added afterwards. Every new host port now also needs `DHCP_ROGUE`.
+- ACL syntax: EOS has no `extended` keyword; ports need `eq` (`eq bootps`); without `counters per-entry`, `show ip access-lists` shows no matches.
+- dnsmasq reads its config only when it starts: the GUEST lease change (2 minutes → 2 hours) needed a redeploy.
+
+### Lessons
+- The relay is a service, triggered by a packet's destination: a broadcast on the SVI goes to UDP 67, where the relay listens; a unicast to the server is routed like any other packet. Relayed: a new packet, source = the SVI's address, TTL 64. Routed: the same IP addresses, TTL − 1.
+- The answer comes back the way the request went. A server asks three questions, in order, to address its answer: did the request come through a relay (giaddr set)? Then to giaddr. Does the client already have an address (ciaddr set)? Then to ciaddr. Otherwise, the broadcast flag decides.
+- A rogue DHCP server only has to answer first, and it only catches clients that broadcast. A race is no defence: the network must decide who may answer, at the port where the answers enter.
+- Predicting the capture first pays off: the ladder had every expected packet, and the wrong fields came from one program's choice (udhcpd's broadcast). Knowing the protocol isn't the same as knowing an implementation.
+- Prove, fix, prove again: the second capture and the counter prove the fix; the victim's new lease proves nothing else broke.
