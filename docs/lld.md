@@ -190,7 +190,7 @@ interface Ethernet3-4
 | Switch | Ports (ingress) | `counters per-entry` |
 |---|---|---|
 | acc-sw1 | Ethernet3 (user-pc1), Ethernet4 (guest-kali) | Yes |
-| acc-sw2 | Ethernet3 (user-pc2), Ethernet4 (guest-pc1) | Not yet (section 10) |
+| acc-sw2 | Ethernet3 (user-pc2), Ethernet4 (guest-pc1) | Yes |
 
 - Line 10 matches a DHCP server's answer: UDP from port 67 (bootps) to port 68 (bootpc). Line 20 lets everything else through; without it, the implicit deny at the end would drop all traffic.
 - Why it never touches srv-dns's answers: they use the same ports, but they reach the access switches through the trunk from core-sw and leave by the host ports. They never enter on a host port. Clients send from port 68, so their own DHCP packets never match.
@@ -243,7 +243,6 @@ The `sed` keeps the output from the `! Command:` line on, which drops the lines 
 - Phase 2 cutover of 10.19.64.65: remove it from core-sw Ethernet3 before the FortiGate's port3 takes it (section 7.1).
 - srv-dns's DNS role: turn DNS on (remove `port=0`) and add option 6 to both pools.
 - dnsmasq's ping check makes a queue (about 3 s per new address, one at a time): fine for 4 hosts, a delay if hundreds of users arrive at once. Keep the ping, because it protects addresses set by hand.
-- acc-sw2's `DHCP_ROGUE` has no `counters per-entry`: add it, like on acc-sw1.
 - Host-port template (Phase 3 automation): every new host port needs its access VLAN, PortFast, BPDU Guard and `DHCP_ROGUE`. On 28 Nov acc-sw2 Ethernet4 first got only its VLAN lines.
 - Not covered yet (Phase 4 attack validation): DHCP starvation, ARP spoofing and IPv6 rogue router advertisements (section 8.3).
 - core-sw's Management0 has its IPv6 address back (section 5.2): confirm whether containerlab re-adds it at every deploy, then remove it after each deploy (automation) or accept it in VRF MGMT.
