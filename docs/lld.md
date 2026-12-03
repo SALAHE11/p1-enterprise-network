@@ -1,6 +1,6 @@
 # Low-level design (LLD)
 
-Project 1, HQ switching and routing. Updated topic by topic; this version covers Phase 1, topics 1 (VLANs and trunks), 2 (STP), 3 (inter-VLAN routing) and 4 (DHCP relay and rogue DHCP defence).
+Project 1, HQ switching and routing. Updated topic by topic; this version covers Phase 1, topics 1 (VLANs and trunks), 2 (STP), 3 (inter-VLAN routing), 4 (DHCP relay and rogue DHCP defence) and 5 (OSPF with OPNsense).
 
 ## 1. VLANs
 | VLAN ID | Name | Subnet | Gateway (core-sw SVI) | Access ports |
@@ -18,6 +18,7 @@ The server zone 10.19.64.64/28 is not a VLAN: in Phase 1 it hangs off a routed p
 | core-sw | Ethernet1 | trunk | 10,100 (native 1) | acc-sw1 Ethernet1 |
 | core-sw | Ethernet2 | trunk | 10,100 (native 1) | acc-sw2 Ethernet1 |
 | core-sw | Ethernet3 | routed, 10.19.64.65/28 | none | host bridge `br-srv` (srv-dns) |
+| core-sw | Ethernet4 | routed, 10.19.64.89/30 | none | host bridge `br-lan` (OPNsense LAN, vtnet2); OSPF (section 9) |
 | acc-sw1 | Ethernet1 | trunk | 10,100 (native 1) | core-sw Ethernet1 |
 | acc-sw1 | Ethernet2 | trunk | 10,100 (native 1) | acc-sw2 Ethernet2 |
 | acc-sw1 | Ethernet3 | access | 100 | user-pc1 |
@@ -81,13 +82,13 @@ core-sw routes between the VLANs (`ip routing`, one SVI per VLAN). Its managemen
 ### 5.1 VRFs
 | VRF | Interfaces | Routing table | Forwards between its interfaces |
 |---|---|---|---|
-| default | Vlan100 10.18.0.1/22, Vlan10 10.19.64.33/27, Ethernet3 10.19.64.65/28 (since 27 Nov) | C 10.18.0.0/22, C 10.19.64.32/27, C 10.19.64.64/28; no default route | Yes (`ip routing`) |
+| default | Vlan100 10.18.0.1/22, Vlan10 10.19.64.33/27, Ethernet3 10.19.64.65/28 (since 27 Nov), Ethernet4 10.19.64.89/30 (since 3 Dec) | C 10.18.0.0/22, C 10.19.64.32/27, C 10.19.64.64/28, C 10.19.64.88/30; O E2 0.0.0.0/0 via 10.19.64.90 (OSPF from OPNsense, since 3 Dec) | Yes (`ip routing`) |
 | MGMT | Management0 172.20.20.4/24 | C 172.20.20.0/24, S 0.0.0.0/0 via 172.20.20.1 (the laptop) | No (`no ip routing vrf MGMT`, added by EOS): only core-sw's own traffic |
 
 - A VRF is a separate routing table with its own list of own addresses; each interface belongs to exactly one VRF. A packet that arrives on an SVI is looked up in VRF default only, so 172.20.20.0/24 doesn't exist for the VLANs.
 - Why: with Management0 in VRF default, the guest VLAN could log in to core-sw, and user traffic followed containerlab's default route out Management0 (`docs/phase-notes/phase-1.md`, topic 3).
 - core-sw's own Internet access is in VRF MGMT: `ping vrf MGMT 8.8.8.8`.
-- The VLANs have no Internet yet: their default route will come from OPNsense by OSPF (later in Phase 1).
+- The VLANs have no Internet yet. Since topic 5, core-sw has a default route from OPNsense by OSPF, but OPNsense's LAN drops user traffic until Phase 2 (option A, section 9).
 
 ### 5.2 Management services on core-sw
 | Service | Port | VRF MGMT | VRF default | Config |
@@ -99,9 +100,10 @@ core-sw routes between the VLANs (`ip routing`, one SVI per VLAN). Its managemen
 
 - A service listens on every own address of its VRF. Turning it off in VRF default closes it on both SVIs.
 - In `transport grpc default` and `transport ssh default`, `default` is the transport's name, not the VRF.
-- IPv6 on Management0: the address 3fff:172:20:20::4/64, removed on 26 Nov, is back in the saved config (seen 29 Nov), probably re-added by containerlab at a redeploy (to confirm). It is in VRF MGMT, so the VLANs can't reach it. There is no IPv6 default route. Open item (section 10).
+- IPv6 on Management0: the address 3fff:172:20:20::4/64, removed on 26 Nov, is back in the saved config (seen 29 Nov), probably re-added by containerlab at a redeploy (to confirm). It is in VRF MGMT, so the VLANs can't reach it. There is no IPv6 default route. Open item (section 11).
 - Checked 26 Nov: from guest-kali, ports 22, 443, 830 and 6030 on 10.19.64.33 and 10.18.0.1 are closed or filtered (`nmap`); from the laptop, SSH, 443, 830 and 6030 on 172.20.20.4 work.
 - Checked again on 28 Nov, after core-sw got a third own address in VRF default (Ethernet3, 10.19.64.65): from guest-kali, nothing open on ports 22, 80, 443, 830, 6030 and 8080 of 10.19.64.65, 10.19.64.33 and 10.18.0.1.
+- Checked again on 3 Dec, after the fourth own address in VRF default (Ethernet4, 10.19.64.89): from user-pc1 and guest-kali, nothing open on the same ports of 10.19.64.89 (closed; 8080 filtered).
 
 ## 6. Management
 | Switch | Management0 | VRF | Default route | Management services |
@@ -212,15 +214,110 @@ interface Ethernet3-4
 - ARP spoofing: a man in the middle without DHCP, by answering ARP for the gateway's address.
 - IPv6: no filtering of rogue router advertisements or DHCPv6.
 
-Open items in section 10.
+Open items in section 11.
 
-## 9. Configs
+## 9. OSPF with OPNsense
+core-sw and OPNsense form one OSPF adjacency in area 0, over the link 10.19.64.88/30. core-sw advertises the HQ subnets; OPNsense advertises a default route (option A, section 9.6). Built and proven on 3 Dec (`docs/phase-notes/phase-1.md`, topic 5).
+
+### 9.1 The link
+| Item | core-sw | OPNsense |
+|---|---|---|
+| Interface | Ethernet4, routed (`no switchport`), description `to opnsense LAN vtnet2` | LAN = vtnet2 (OPT1 role, third card of the VM) |
+| Address | 10.19.64.89/30 | 10.19.64.90/30, no upstream gateway |
+| MTU | 1500 (`show interfaces Ethernet4`) | 1500 (`ifconfig vtnet2`) |
+| Blocks on the interface | "Block private networks" and "Block bogon networks" don't exist on EOS | Both unticked: 10.19.64.89 is a private address |
+
+- Layer 2: the host bridge `br-lan` (created by `topology/bridges-up.sh`, `bridge.stp no`). containerlab plugs core-sw Ethernet4 into it (`kind: bridge` node, laptop-side end `core-sw-eth4`). libvirt plugs OPNsense's third card into it at every VM start, as a tap interface `vnetN` (the number changes; on 3 Dec `vnet2`). Match them by MAC: the tap's MAC is the card's MAC with the first byte set to `fe` (vtnet2 `52:54:00:13:1a:2b`, tap `fe:54:00:13:1a:2b`).
+- Before OSPF: OPNsense → 10.19.64.89 ping works with no rule (OPNsense starts the conversation, its state lets the replies in); core-sw → 10.19.64.90 fails (no rule on LAN, the default deny drops it and logs it).
+
+### 9.2 OSPF settings
+| Setting | core-sw (cEOS 4.32.5.1M) | OPNsense (FRR 10.7.1, os-frr 2.1, OPNsense 26.7.10p1) |
+|---|---|---|
+| Process | `router ospf 1` (the 1 is a local process ID, never compared) | `router ospf` (FRR's single instance; a number would mean FRR's multi-instance mode) |
+| Router ID | `router-id 10.19.64.89` | `ospf router-id 10.19.64.90` |
+| Where OSPF runs | `network` lines for 10.18.0.0/22, 10.19.64.32/27, 10.19.64.64/28 and 10.19.64.88/30, area 0.0.0.0 | vtnet2 only (`ip ospf area 0` under the interface, no `network` line) |
+| Passive | `passive-interface default`, `no passive-interface Ethernet4` | no other interface runs OSPF |
+| Network type | `ip ospf network point-to-point` on Ethernet4 | `ip ospf network point-to-point` on vtnet2 |
+| Cost | `ip ospf cost 10` | `ip ospf cost 10` |
+| Timers | defaults: hello 10 s, dead 40 s | same |
+| Authentication | `ip ospf authentication message-digest` + `ip ospf message-digest-key 1 sha256 0 <key>` | `key chain OSPF-CORE` → `key 1` → `key-string <key>`, `cryptographic-algorithm hmac-sha-256`; `ip ospf authentication key-chain OSPF-CORE` on vtnet2 |
+| Logging | `log-adjacency-changes detail` | `log-adjacency-changes detail` |
+| Default route | receives `O E2 0.0.0.0/0` via 10.19.64.90 | `default-information originate` (no `always`) |
+| LSA limit | `max-lsa 12000` (EOS default, shown in the running config) | none set |
+
+- Ethernet4 also carries `ip ospf area 0.0.0.0`, typed during the lab: it does the same job as the `network 10.19.64.88/30` line. One method only: to remove (section 11).
+- `network` lines turn OSPF on for the interfaces whose address falls inside them; `no passive-interface` only lets an interface that already runs OSPF send Hellos. Networks travel in LSAs (core-sw's Router LSA), never in Hellos.
+- Both ends must agree on the key ID (1), the algorithm and the key. EOS limits the key to 16 characters, even with SHA-256 (`LINE Auth key (max 16 chars)`), so the key is 16 characters from `openssl rand -base64 12` (96 random bits).
+
+### 9.3 OPNsense's FRR config: Manual config
+- The os-frr 2.1 GUI writes only MD5 or plain authentication: its template (`net/frr/.../templates/OPNsense/Quagga/Config/ospfd.conf` in `opnsense/plugins`) emits `message-digest-key N md5` or `authentication-key`, and the dropdown offers None, MD5 and plain. FRR 10.7 itself supports HMAC-SHA key chains. Without Manual config, the plugin rewrites `frr.conf` from the GUI fields at every save and reboot, so hand-typed lines would vanish.
+- Routing → General: **Enable** on, **Manual config** on (the plugin stops generating `/usr/local/etc/frr/frr.conf`; added in os-frr 1.54), **Enabled daemons** `ospf`, **Firewall rules** off. With Manual config on, the GUI's OSPF pages disappear.
+- The config is typed in `vtysh` (FRR's own CLI; the FreeBSD shell doesn't know `conf t`) and saved with `write memory`, which writes `/usr/local/etc/frr/frr.conf`.
+- The repo copy, with the key replaced, is `configs/opnsense/frr.conf`. OPNsense's own backup (`config.xml`) doesn't contain this file: the repo is its backup.
+- Reboot test (3 Dec): passed. After `virsh reboot`, the neighbour came back FULL on its own, so `frr.conf` survives a reboot in Manual config.
+- Admin access used for this: SSH on OPNsense, listening on MGMT only, root with a password (System → Settings → Administration). Key-only login is a Phase 2 hardening item (section 11).
+
+### 9.4 OPNsense firewall rule (LAN)
+| Item | Value |
+|---|---|
+| Alias | `OSPF_DST`, type Host(s): `224.0.0.5`, `10.19.64.90` (one entry each) |
+| Rule | Pass, in, IPv4, protocol OSPF, source single host 10.19.64.89, destination `OSPF_DST`, description `OSPF from core-sw` |
+| Everything else entering LAN | Default deny, logged (Firewall → Settings → Advanced → Logging → Default block) |
+
+- The plugin's automatic rules stay off. Its code (`frr_firewall()` in `src/etc/inc/plugins.inc.d/frr.inc`) passes OSPF to 224.0.0.5, 224.0.0.6 and more with no interface and no source, as `quick` rules loaded ahead of the user's rules: any interface, any sender.
+- 224.0.0.6 isn't needed: it's only used on broadcast networks, for the designated routers.
+
+### 9.5 Best-practice table: final status
+Researched and approved on 30 Nov (decision 25). Status after the lab of 3 Dec.
+
+| Practice | Status | Notes |
+|---|---|---|
+| HMAC-SHA authentication on the link, one key per link | Done | HMAC-SHA-256 on both ends (OPNsense through Manual config, section 9.3). Gap: EOS caps the key at 16 characters |
+| Passive by default, OSPF active only on the /30 | Done | core-sw: `passive-interface default`; OPNsense: OSPF on vtnet2 only |
+| One hand-written rule on OPNsense's LAN; automatic rules off | Done | Section 9.4 |
+| Never advertise a management network; no redistribution on OPNsense | Done | OPNsense advertises its /30 and the default route only. But see section 9.7: before its router ID was set, FRR picked the MGMT address as router ID |
+| A default route only from the Internet edge, without `always` | Done | Option A, proven (section 9.6) |
+| OSPF key out of the public repo | Done | Placeholder `<OSPF_KEY>` in `configs/core-sw/core-sw.cfg` and `configs/opnsense/frr.conf`; the real key in `~/.p1-ospf-key` (mode 600) on the laptop. A first key was pasted into a chat on 3 Dec and replaced at once |
+| Point-to-point network type | Done | Both ends |
+| Router ID set by hand | Done | Set it before OSPF starts on any interface (section 9.7) |
+| Same explicit cost on both ends | Done | 10 on both. The defaults weren't read first |
+| Default timers; BFD only with a backup path | Done | No BFD in v1 |
+| Log neighbour changes | Done | `log-adjacency-changes detail` on both |
+| Same MTU on both ends | Done | 1500 on both |
+| Redistribute only through a route map | Phase 2 | core-sw's static route to the server zone via the FortiGate |
+| One data default gateway on OPNsense (WAN), none through MGMT | Phase 2 flag | Clashes with MGMT getting its gateway from libvirt by DHCP; decide when WAN is wired |
+| An LSA limit, set high | Present | EOS default `max-lsa 12000`; review in the Phase 2 hardening |
+| Scripted health checks | Phase 4 | Neighbour FULL, expected routes, OSPF on no other interface |
+| Key rotation | Runbook (later) | The DISA STIG flags keys older than 180 days |
+
+### 9.6 Verification (3 Dec)
+| Test | Must give | Result |
+|---|---|---|
+| core-sw: `show ip ospf neighbor` | 10.19.64.90 FULL | FULL |
+| OPNsense: `vtysh -c "show ip ospf neighbor"` | 10.19.64.89 Full | `Full/-` (no DR on point-to-point) |
+| core-sw: `show ip route ospf` | `O E2 0.0.0.0/0` via 10.19.64.90, Ethernet4 | As expected |
+| OPNsense: `vtysh -c "show ip route ospf"` | 10.18.0.0/22, 10.19.64.32/27, 10.19.64.64/28 via 10.19.64.89 | As expected |
+| Option A: user-pc1 and guest-kali `ping -c 2 -W 1 8.8.8.8` | No reply | 100 % loss, no error message (a silent firewall drop) |
+| Option A: OPNsense Live View | The drops on LAN, label "Default deny" | As expected |
+| `nmap -Pn -p 22,80,443,830,6030,8080` from user-pc1 and guest-kali to 10.19.64.89, 10.19.64.90 and 192.168.122.184 | Nothing open | 10.19.64.89: closed, 8080 filtered; 10.19.64.90 and 192.168.122.184 (OPNsense's MGMT address): all filtered |
+
+- Why the pings fail silently: core-sw now has a default route, so it sends the packet to OPNsense, and OPNsense's LAN drops it on the way in. Before topic 5, core-sw had no default route and answered "Destination Net Unreachable" itself.
+- 192.168.122.184 is filtered too: the packet enters OPNsense through LAN, so LAN's rules decide, whatever interface owns the address.
+
+### 9.7 Findings from the capture (`captures/p1-ospf-adjacency.pcap`)
+- **HMAC-SHA-256 works between EOS and FRR.** EOS's `message-digest-key … sha256` and FRR's key chain produce the same 32-byte digest (RFC 5709).
+- **Authentication mismatch = no neighbour on either side.** From 15:46:47 to 16:03:01 core-sw ran OSPF on Ethernet4 without authentication (98 Hellos, authentication type 0) while OPNsense's Hellos were authenticated. Each side discarded the other's packets, so both kept listing no neighbour: not even Init.
+- **Sequence numbers: EOS and FRR read the rule differently.** With cryptographic authentication each packet carries a sequence number. EOS gives every packet sent in the same second the same number (212135 on four packets at 16:03:11). FRR's default is the strict check of RFC 7474 (`compatible rfc7474`, on by default in FRR's source): a number must be higher than the last one received, so FRR dropped all but the first packet of each burst. The 5-second retransmissions recovered them: FULL took about 15 s instead of milliseconds, and every later burst can cost 5 s. Decision (3 Dec): keep the strict check (better replay protection). To relax it: `ip ospf compatible rfc7474 disable` under vtnet2. FRR's log: confirmed in OPNsense's log: `ospf_check_hmac_sha bad sequence 212150 (expect > 212150), Router-ID: 10.19.64.89` at 16:03:26. The same message came back at 17:58 and 18:55, when core-sw's periodic LSA refreshes sent bursts too, so the delay recurs.
+- **Router ID picked automatically.** OPNsense's first 5 Hellos (14:53:08 to 14:53:49) carried router ID 192.168.122.184, its MGMT address, chosen by FRR before `ospf router-id 10.19.64.90` was in place. It exposed the management address in packets on LAN for 41 s. Set the router ID before OSPF starts on any interface.
+
+## 10. Configs
 | Device | File |
 |---|---|
 | core-sw | `configs/core-sw/core-sw.cfg` |
 | acc-sw1 | `configs/acc-sw1/acc-sw1.cfg` |
 | acc-sw2 | `configs/acc-sw2/acc-sw2.cfg` |
 | srv-dns | `configs/srv-dns/dnsmasq.conf` (image: `images/srv-dns/Dockerfile`) |
+| OPNsense (FRR) | `configs/opnsense/frr.conf` (Manual config, section 9.3) |
 
 Switch configs are exported from the repo root with:
 ```bash
@@ -228,7 +325,20 @@ for s in core-sw acc-sw1 acc-sw2; do docker exec clab-p1-enterprise-$s Cli -p 15
 ```
 The `sed` keeps the output from the `! Command:` line on, which drops the lines Cli prints before the config.
 
-## 10. Open items
+OPNsense's FRR config is copied from the repo root with:
+```bash
+scp root@192.168.122.184:/usr/local/etc/frr/frr.conf configs/opnsense/
+```
+
+**The OSPF key never goes into the repo.** After every export, before `git add`, replace it with a placeholder:
+```bash
+sed -i -E 's/(message-digest-key [0-9]+ sha256) .*/\1 0 <OSPF_KEY>/' configs/core-sw/core-sw.cfg
+sed -i -E 's/(key-string) .*/\1 <OSPF_KEY>/' configs/opnsense/frr.conf
+grep -rn "<OSPF_KEY>" configs/
+```
+Whatever form EOS shows the key in (`0` in clear, `7` which can be reversed, or `8a` encrypted with AES-256-GCM), it is replaced. The real key is kept on the laptop only, in `~/.p1-ospf-key` (mode 600).
+
+## 11. Open items
 - The native VLAN is still 1 (default) on all trunks. Hardening option: use an unused VLAN as the native VLAN on every trunk (to decide later).
 - BPDU Guard attack test: needs a tool that forges BPDUs; planned for Phase 4 (attack validation from guest-kali).
 - No backup root: if core-sw fails, the lowest MAC wins (acc-sw2). Option: give acc-sw2 priority 8192 as the planned backup root.
@@ -246,3 +356,13 @@ The `sed` keeps the output from the `! Command:` line on, which drops the lines 
 - Host-port template (Phase 3 automation): every new host port needs its access VLAN, PortFast, BPDU Guard and `DHCP_ROGUE`. On 28 Nov acc-sw2 Ethernet4 first got only its VLAN lines.
 - Not covered yet (Phase 4 attack validation): DHCP starvation, ARP spoofing and IPv6 rogue router advertisements (section 8.3).
 - core-sw's Management0 has its IPv6 address back (section 5.2): confirm whether containerlab re-adds it at every deploy, then remove it after each deploy (automation) or accept it in VRF MGMT.
+- OPNsense SSH: opened on 3 Dec on MGMT, with root and a password, to type the FRR config. Phase 2 hardening: key-only login, then an admin user instead of root.
+- OPNsense's FRR config lives outside the GUI and outside `config.xml` (Manual config, section 9.3): copy `frr.conf` to the repo after every change. Phase 4 automation can push it from the repo instead.
+- OSPF key rotation: a runbook step (the DISA STIG flags keys older than 180 days). Not tested yet: rotating without losing the adjacency (EOS accepts several `message-digest-key` IDs; FRR key chains have lifetimes). EOS caps the key at 16 characters.
+- FRR's strict sequence-number check against EOS's repeated numbers (section 9.7): every burst of OSPF packets can cost up to 5 s. Revisit in Phase 2 if convergence time matters (`ip ospf compatible rfc7474 disable` on vtnet2).
+- Rogue OSPF router attack from guest-kali (fake LSAs, a faked source address): Phase 4 attack validation.
+- OSPF cost: set to 10 by hand on both ends; the platform defaults weren't read first.
+- Phase 2: one data default gateway on OPNsense (WAN), none through MGMT. Clashes with MGMT getting its gateway from libvirt by DHCP; decide when WAN is wired.
+- Phase 2: core-sw's static route to the server zone via the FortiGate goes into OSPF only through a route map that names the prefix.
+- core-sw Ethernet4: remove the duplicate `ip ospf area 0.0.0.0` (the `network 10.19.64.88/30` line already covers it), then export again.
+- How EOS stores the OSPF key in its config (in clear, type 7 or AES `8a`, which `?` offers): check, and encrypt it if possible (Phase 2 hardening).

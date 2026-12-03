@@ -224,3 +224,64 @@ Predictions were written the day before (DHCP exercises) and checked in two capt
 - A rogue DHCP server only has to answer first, and it only catches clients that broadcast. A race is no defence: the network must decide who may answer, at the port where the answers enter.
 - Predicting the capture first pays off: the ladder had every expected packet, and the wrong fields came from one program's choice (udhcpd's broadcast). Knowing the protocol isn't the same as knowing an implementation.
 - Prove, fix, prove again: the second capture and the counter prove the fix; the victim's new lease proves nothing else broke.
+
+## Topic 5: OSPF with OPNsense (29 Nov–3 Dec)
+
+### What was built
+- The link core-sw Ethernet4 (10.19.64.89/30) ↔ OPNsense LAN vtnet2 (10.19.64.90/30), through the host bridge `br-lan`: a new `br-lan` node and the link `["core-sw:eth4", "br-lan:core-sw-eth4"]` in the clab file.
+- OSPF area 0 on that link: point-to-point, cost 10, router IDs by hand, HMAC-SHA-256 authentication. core-sw advertises USERS, GUEST, the server zone and the /30; OPNsense advertises a default route without `always` (option A).
+- OPNsense: firmware updated to 26.7.10p1 (snapshot `pre-update-3dec` taken first), the os-frr plugin installed, FRR in Manual config mode so it can use HMAC-SHA, one hand-written LAN rule for OSPF, default-block logging on, SSH on MGMT.
+- Details in `docs/lld.md` section 9; the capture in `captures/README.md`.
+
+### Best practices first (decision 25)
+For the first time, the topic opened with a best-practice table (security, design, operations), researched in vendor docs, RFCs and hardening guides (DISA STIG, NSA) and approved on 30 Nov, before the refresher and the lab. The final status of each practice is in `docs/lld.md` section 9.5.
+
+- **Authentication: decided by three checks in the lab.** EOS offered `sha256` (up to `sha512`) for `ip ospf message-digest-key`. OPNsense runs FRR 10.7.1, new enough for HMAC-SHA key chains, but the plugin's GUI offers only MD5 and plain. Reading the plugin's source showed why (its template only writes MD5 or plain) and showed the way out: Manual config, where you own `frr.conf`. Both ends could do SHA, so the approved rule ("SHA if both ends can") applied.
+- **The plugin's "Firewall rules" box:** its code adds `quick` pass rules for OSPF with no interface and no source. They would be checked before the hand-written rule and let OSPF in from anyone on any interface, so the box stays off.
+
+### Tests and predictions
+| Test | Prediction | Result |
+|---|---|---|
+| OPNsense → 10.19.64.89 ping, before any rule | Works: OPNsense starts the conversation, its state lets the replies in | Correct |
+| core-sw → 10.19.64.90 ping | Fails: no state, no rule, default deny | Correct: 100 % loss; 3 red "Default deny" lines in the Live View |
+| Neighbour state | FULL on both | core-sw `FULL`, OPNsense `Full/-` |
+| Routes | `O E2 0.0.0.0/0` on core-sw; the 3 HQ subnets on OPNsense | As expected |
+| user-pc1 and guest-kali → 8.8.8.8 | Fails, dropped by OPNsense's default deny | Correct: 100 % loss; drops in the Live View. Not said: the drop is silent, so no error message |
+| nmap on core-sw's and OPNsense's addresses from both VLANs | Nothing open | Nothing open (details in `docs/lld.md` section 9.6) |
+| Capture: who sends the first DBD | OPNsense, flag MS | Partly: OPNsense, with I + M + MS; every router opens ExStart claiming master, the higher router ID wins |
+| Capture: LSA headers per DBD | core-sw 1, OPNsense 2 | Correct |
+| Capture: where DBD, LSR, LSU and LSAck go | 224.0.0.5 | Correct for 37 of 38; one direct LSAck went unicast to 10.19.64.90 |
+| Reboot OPNsense | Neighbour back to FULL by itself | Correct: FULL again on core-sw, so Manual config keeps `frr.conf` |
+
+### Security analysis: who may speak OSPF to whom
+- **The threat:** a rogue router injecting routes, for example a /32 for srv-dns's address that beats the connected /28 (longest prefix) and pulls the traffic to the attacker.
+- **The layers:** passive interfaces keep core-sw silent towards the hosts; OPNsense accepts OSPF on LAN only from 10.19.64.89; authentication protects both ends of the link.
+- **Why authentication matters most (mastery check):** a guest host can fake the source 10.19.64.89 and send OSPF unicast to 10.19.64.90. core-sw routes it (the address isn't its own), and the source filter lets it in. Only the digest check stops it: the attacker has no key.
+- **Not attacked in the lab yet:** a rogue OSPF router in GUEST. Planned for Phase 4 (attack validation from guest-kali).
+
+### Observations
+- A GUI and the engine it wraps are two different things: FRR could do HMAC-SHA, the plugin couldn't write it. The plugin's code answered what its documentation didn't.
+- EOS caps OSPF keys at 16 characters, even with SHA-256.
+- HMAC-SHA-256 works between EOS and FRR, but they read the sequence-number rule differently: EOS repeats one number within a second, FRR's strict default (RFC 7474) drops the repeats, and retransmissions every 5 s make up for it (`captures/README.md`).
+- With authentication on one end only, neither side shows a neighbour: the packets are discarded before OSPF reads them.
+- core-sw's Router LSA changed each time a `network` line was added (sequence 0x80000004, 0x80000005, 0x80000006): one LSU and one LSAck per change, no new DBD exchange.
+- FRR picked OPNsense's MGMT address as router ID for 41 s, before `ospf router-id` applied.
+
+### Problems and fixes
+- The lab file: the `br-lan` node was indented with 5 and 7 spaces instead of 4 and 6, so the YAML didn't parse; and an earlier edit was still open in vim, not saved. Checked with a YAML parser before the deploy.
+- EOS: `ip address` typed before `no switchport` is ignored with a warning (as on 11 Nov).
+- OPNsense alias: two addresses typed in one entry are rejected; each address is its own entry.
+- `conf t` typed in OPNsense's FreeBSD shell: "command not recognized". FRR's CLI is `vtysh`.
+- Pasting a long key into the VM console window doesn't work: SSH to OPNsense on MGMT instead.
+- EOS refused the first key (32 characters; the limit is 16). That key had also been pasted into a chat, so it was replaced (`openssl rand -base64 12`, 16 characters).
+- core-sw ran OSPF on Ethernet4 for 16 minutes without authentication (no neighbour on either side) before the authentication lines were added.
+- `ip ospf area 0.0.0.0` was typed on Ethernet4 as well as a `network` line for the same subnet. One method only: the duplicate is still in the 3 Dec export (open item in `docs/lld.md` section 11).
+- RAM: Firefox used about 5 GB; its tabs were closed before the deploy.
+
+### Lessons
+- Best practices first: the table turned "MD5 is what the GUI offers" into "find out what both ends can really do", and the answer was HMAC-SHA.
+- When a GUI can't do something, check the engine underneath, then read the wrapper's code. Check what a convenience checkbox really creates before ticking it.
+- A `network` line turns OSPF on for an interface; `passive` keeps it quiet; LSAs carry the networks, Hellos only find neighbours.
+- Same RFC, different implementations: the capture showed a real interop difference that no show command did.
+- Firewall drop vs routing drop: with option A, a user's packet dies silently at OPNsense's LAN; without a default route, core-sw reports "Destination Net Unreachable" from 10.18.0.1.
+- A key that has been shown anywhere is a leaked key: replace it.

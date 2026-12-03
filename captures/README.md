@@ -12,6 +12,7 @@ Open a file in Wireshark and follow the frame numbers or the display filters giv
 | `p1-dhcp-relay-et3.pcap` | 28 Nov | core-sw Et3 (to srv-dns) | The relay's requests to srv-dns; dnsmasq's ping queue |
 | `p1-dhcp-rogue-attack.pcap` | 29 Nov | core-sw Et2 (trunk) | A rogue DHCP server wins the race |
 | `p1-dhcp-rogue-blocked.pcap` | 29 Nov | core-sw Et2 (trunk) | The same attack after the ACL fix |
+| `p1-ospf-adjacency.pcap` | 3 Dec | core-sw Et4 (to OPNsense) | OSPF adjacency with HMAC-SHA-256; EOS vs FRR sequence numbers |
 
 ## p1-8021q-trunk.pcap: the VLAN tag on a trunk (22 Nov 2026)
 
@@ -172,3 +173,48 @@ The proof is what's missing: no Offer, ACK or ARP from guest-kali (`eth.src == a
 **Second run** (same attack, after `counters per-entry` was added on acc-sw1; not captured): the deny line's counter rose.
 
 **Interview version.** "After proving the attack, I put an ingress ACL on every host port that drops UDP from port 67 to port 68, a DHCP server's answer, and ran the same attack again. The rogue still sent its Offer, but it never reached the core, the deny counter rose, and the victim got its lease from the real server through the same filtered port."
+
+## p1-ospf-adjacency.pcap: OSPF between core-sw and OPNsense (3 Dec 2026)
+
+| | |
+|---|---|
+| Capture point | core-sw Et4, the routed port to OPNsense's LAN (no VLAN tag) |
+| Filter | `ip proto 89` (OSPF only) |
+| Setup | Started at 14:19, before any OSPF config; stopped at about 16:12. 638 packets. OPNsense: FRR 10.7.1, HMAC-SHA-256 key chain on vtnet2. core-sw: OSPF on Ethernet4, authentication added later. Both point-to-point, cost 10 |
+| Question | How do the two routers become neighbours, and does HMAC-SHA work between EOS and FRR? |
+
+**What happened.** OPNsense sent Hellos alone from 14:53. core-sw started OSPF on Ethernet4 at 15:46:47 without authentication, so each side discarded the other's Hellos for 16 minutes. At 16:03:11 core-sw's first authenticated Hello listed OPNsense, and the adjacency formed in about 15 s. The ladder went as expected, but with retransmissions every 5 s.
+
+**Evidence** (Wireshark: `ospf.msg != 1` hides the Hellos; times are the laptop's clock)
+
+| Frame | Time | Packet |
+|---|---|---|
+| 1–5 | 14:53:08–14:53:49 | OPNsense's Hellos with router ID 192.168.122.184 (its MGMT address, picked automatically) |
+| 6 | 14:53:59 | First Hello with router ID 10.19.64.90 |
+| 322 | 15:46:47 | core-sw's first Hello: authentication type 0, no neighbour listed |
+| 518 | 16:03:11.089 | core-sw's first authenticated Hello; it already lists 10.19.64.90 |
+| 519 | 16:03:11.089 | OPNsense: DBD, flags I + M + MS, no LSA header (claims master) |
+| 520 | 16:03:11.090 | core-sw: DBD, no flags (slave), OPNsense's DD sequence number, 1 header: its Router LSA |
+| 521 | 16:03:11.091 | OPNsense: DBD, MS, 2 headers: its Router LSA and the External LSA 0.0.0.0 |
+| 522, 523 | 16:03:11.091 | LSR both ways: each asks for what it lacks |
+| 525 | 16:03:11.091 | core-sw: LSU with its Router LSA |
+| 526–541 | 16:03:16–16:03:26 | The same DBD, LSR and LSU sent again, every 5 s |
+| 533 | 16:03:16.092 | core-sw's Router LSA, sequence 0x80000003: now with a point-to-point link to 10.19.64.90 |
+| 543 | 16:03:26.094 | OPNsense's Router LSA, sequence 0x80000004, with its link to 10.19.64.89 |
+| 545, 546 | 16:03:26–27 | LSAcks both ways |
+| 550 | 16:03:31.094 | The only unicast packet: a direct LSAck from core-sw to 10.19.64.90 |
+| 569, 579, 585 | 16:05:05–16:06:06 | core-sw's Router LSA, sequences 0x80000004 to 0x80000006: one new subnet each time a `network` line was added. Each acknowledged by OPNsense (570, 580, 586) |
+
+**Surprises**
+- **Retransmissions every 5 s.** core-sw gave the same authentication sequence number to every packet it sent within one second (212135 on frames 520, 523, 524 and 525). FRR's default check (RFC 7474) wants each number higher than the last, so it dropped all but the first of each burst. The retransmission timer (5 s) recovered them. FRR's log: confirmed in OPNsense's log: `ospf_check_hmac_sha bad sequence 212150 (expect > 212150), Router-ID: 10.19.64.89` at 16:03:26. The same message came back at 17:58 and 18:55, when core-sw's periodic LSA refreshes sent bursts too, so the delay recurs.
+- **Only one DBD with I + M + MS.** The textbook has both routers claim master. core-sw received OPNsense's claim before sending its own, saw the higher router ID and answered as the slave straight away.
+- **Router ID = the MGMT address** for the first 41 s (frames 1–5), before `ospf router-id` applied.
+- **No neighbour, not even Init,** while only one side authenticated (frames 322–517).
+
+**Rules**
+- Master/slave happens on every adjacency; point-to-point only skips the DR election. The higher router ID is master.
+- One header per LSA in a DBD, never one per link: core-sw's single Router LSA holds all its links.
+- A changed LSA is flooded whole in an LSU with a higher sequence number and acknowledged by an LSAck; no new DBD exchange.
+- An authentication mismatch discards packets before OSPF reads them.
+
+**Interview version.** "I ran OSPF between an Arista switch and OPNsense with HMAC-SHA-256. The GUI only offered MD5, so I read the plugin's code, switched FRR to manual config and wrote the key chain myself. The capture proved the digests matched, and also showed something no show command did: EOS reuses one authentication sequence number within a second, FRR's strict RFC 7474 check drops the repeats, and the adjacency only came up thanks to retransmissions. I documented it as an interop finding and kept the strict check for replay protection."

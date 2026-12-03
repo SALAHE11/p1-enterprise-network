@@ -48,7 +48,8 @@ topology:
       exec:
         - ip address add 10.19.64.66/28 dev eth1
         - ip route add default via 10.19.64.65  # gateway: core-sw Et3
-
+    br-lan:
+      kind: bridge
   links:
     - endpoints: ["core-sw:eth1", "acc-sw1:eth1"]    # link 1: trunk
     - endpoints: ["acc-sw1:eth3", "user-pc1:eth1"]   # link 4: access, VLAN 100
@@ -59,3 +60,4 @@ topology:
     - endpoints: ["core-sw:eth3", "br-srv:core-sw-eth3"]
     - endpoints: ["srv-dns:eth1", "br-srv:srv-dns-eth1"]
     - endpoints: ["acc-sw2:eth4", "guest-pc1:eth1"]
+    - endpoints: ["core-sw:eth4", "br-lan:core-sw-eth4"]
