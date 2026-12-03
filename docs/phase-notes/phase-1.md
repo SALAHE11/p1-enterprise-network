@@ -275,7 +275,7 @@ For the first time, the topic opened with a best-practice table (security, desig
 - Pasting a long key into the VM console window doesn't work: SSH to OPNsense on MGMT instead.
 - EOS refused the first key (32 characters; the limit is 16). That key had also been pasted into a chat, so it was replaced (`openssl rand -base64 12`, 16 characters).
 - core-sw ran OSPF on Ethernet4 for 16 minutes without authentication (no neighbour on either side) before the authentication lines were added.
-- `ip ospf area 0.0.0.0` was typed on Ethernet4 as well as a `network` line for the same subnet. One method only: the duplicate is still in the 3 Dec export (open item in `docs/lld.md` section 11).
+- `ip ospf area 0.0.0.0` was typed on Ethernet4 as well as a `network` line for the same subnet. One method only: removed the same evening with `no ip ospf area 0.0.0.0` (EOS wants the area in the `no` form too).
 - RAM: Firefox used about 5 GB; its tabs were closed before the deploy.
 
 ### Lessons

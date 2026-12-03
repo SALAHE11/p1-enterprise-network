@@ -245,7 +245,7 @@ core-sw and OPNsense form one OSPF adjacency in area 0, over the link 10.19.64.8
 | Default route | receives `O E2 0.0.0.0/0` via 10.19.64.90 | `default-information originate` (no `always`) |
 | LSA limit | `max-lsa 12000` (EOS default, shown in the running config) | none set |
 
-- Ethernet4 also carries `ip ospf area 0.0.0.0`, typed during the lab: it does the same job as the `network 10.19.64.88/30` line. One method only: to remove (section 11).
+- `ip ospf area 0.0.0.0`, typed on Ethernet4 during the lab, did the same job as the `network 10.19.64.88/30` line; removed on 3 Dec (`no ip ospf area 0.0.0.0`), so one method only.
 - `network` lines turn OSPF on for the interfaces whose address falls inside them; `no passive-interface` only lets an interface that already runs OSPF send Hellos. Networks travel in LSAs (core-sw's Router LSA), never in Hellos.
 - Both ends must agree on the key ID (1), the algorithm and the key. EOS limits the key to 16 characters, even with SHA-256 (`LINE Auth key (max 16 chars)`), so the key is 16 characters from `openssl rand -base64 12` (96 random bits).
 
@@ -364,5 +364,4 @@ Whatever form EOS shows the key in (`0` in clear, `7` which can be reversed, or 
 - OSPF cost: set to 10 by hand on both ends; the platform defaults weren't read first.
 - Phase 2: one data default gateway on OPNsense (WAN), none through MGMT. Clashes with MGMT getting its gateway from libvirt by DHCP; decide when WAN is wired.
 - Phase 2: core-sw's static route to the server zone via the FortiGate goes into OSPF only through a route map that names the prefix.
-- core-sw Ethernet4: remove the duplicate `ip ospf area 0.0.0.0` (the `network 10.19.64.88/30` line already covers it), then export again.
 - How EOS stores the OSPF key in its config (in clear, type 7 or AES `8a`, which `?` offers): check, and encrypt it if possible (Phase 2 hardening).
