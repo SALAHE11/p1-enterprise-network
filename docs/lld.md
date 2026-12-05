@@ -1,6 +1,6 @@
 # Low-level design (LLD)
 
-Project 1, HQ switching and routing. Updated topic by topic; this version covers Phase 1, topics 1 (VLANs and trunks), 2 (STP), 3 (inter-VLAN routing), 4 (DHCP relay and rogue DHCP defence) and 5 (OSPF with OPNsense).
+Project 1, HQ switching and routing. Updated topic by topic; this version covers Phase 1, topics 1 (VLANs and trunks), 2 (STP), 3 (inter-VLAN routing), 4 (DHCP relay and rogue DHCP defence) and 5 (OSPF with OPNsense), and Phase 2, topic 1 (WAN side and outbound NAT).
 
 ## 1. VLANs
 | VLAN ID | Name | Subnet | Gateway (core-sw SVI) | Access ports |
@@ -100,7 +100,7 @@ core-sw routes between the VLANs (`ip routing`, one SVI per VLAN). Its managemen
 
 - A service listens on every own address of its VRF. Turning it off in VRF default closes it on both SVIs.
 - In `transport grpc default` and `transport ssh default`, `default` is the transport's name, not the VRF.
-- IPv6 on Management0: the address 3fff:172:20:20::4/64, removed on 26 Nov, is back in the saved config (seen 29 Nov), probably re-added by containerlab at a redeploy (to confirm). It is in VRF MGMT, so the VLANs can't reach it. There is no IPv6 default route. Open item (section 11).
+- IPv6 on Management0: the address 3fff:172:20:20::4/64, removed on 26 Nov, is back in the saved config (seen 29 Nov), probably re-added by containerlab at a redeploy (to confirm). It is in VRF MGMT, so the VLANs can't reach it. There is no IPv6 default route. Open item (section 12).
 - Checked 26 Nov: from guest-kali, ports 22, 443, 830 and 6030 on 10.19.64.33 and 10.18.0.1 are closed or filtered (`nmap`); from the laptop, SSH, 443, 830 and 6030 on 172.20.20.4 work.
 - Checked again on 28 Nov, after core-sw got a third own address in VRF default (Ethernet3, 10.19.64.65): from guest-kali, nothing open on ports 22, 80, 443, 830, 6030 and 8080 of 10.19.64.65, 10.19.64.33 and 10.18.0.1.
 - Checked again on 3 Dec, after the fourth own address in VRF default (Ethernet4, 10.19.64.89): from user-pc1 and guest-kali, nothing open on the same ports of 10.19.64.89 (closed; 8080 filtered).
@@ -214,7 +214,7 @@ interface Ethernet3-4
 - ARP spoofing: a man in the middle without DHCP, by answering ARP for the gateway's address.
 - IPv6: no filtering of rogue router advertisements or DHCPv6.
 
-Open items in section 11.
+Open items in section 12.
 
 ## 9. OSPF with OPNsense
 core-sw and OPNsense form one OSPF adjacency in area 0, over the link 10.19.64.88/30. core-sw advertises the HQ subnets; OPNsense advertises a default route (option A, section 9.6). Built and proven on 3 Dec (`docs/phase-notes/phase-1.md`, topic 5).
@@ -255,7 +255,7 @@ core-sw and OPNsense form one OSPF adjacency in area 0, over the link 10.19.64.8
 - The config is typed in `vtysh` (FRR's own CLI; the FreeBSD shell doesn't know `conf t`) and saved with `write memory`, which writes `/usr/local/etc/frr/frr.conf`.
 - The repo copy, with the key replaced, is `configs/opnsense/frr.conf`. OPNsense's own backup (`config.xml`) doesn't contain this file: the repo is its backup.
 - Reboot test (3 Dec): passed. After `virsh reboot`, the neighbour came back FULL on its own, so `frr.conf` survives a reboot in Manual config.
-- Admin access used for this: SSH on OPNsense, listening on MGMT only, root with a password (System → Settings → Administration). Key-only login is a Phase 2 hardening item (section 11).
+- Admin access used for this: SSH on OPNsense, listening on MGMT only, root with a password (System → Settings → Administration). Key-only login is a Phase 2 hardening item (section 12).
 
 ### 9.4 OPNsense firewall rule (LAN)
 | Item | Value |
@@ -285,7 +285,7 @@ Researched and approved on 30 Nov (decision 25). Status after the lab of 3 Dec.
 | Log neighbour changes | Done | `log-adjacency-changes detail` on both |
 | Same MTU on both ends | Done | 1500 on both |
 | Redistribute only through a route map | Phase 2 | core-sw's static route to the server zone via the FortiGate |
-| One data default gateway on OPNsense (WAN), none through MGMT | Phase 2 flag | Clashes with MGMT getting its gateway from libvirt by DHCP; decide when WAN is wired |
+| One data default gateway on OPNsense (WAN), none through MGMT | Done (4 Dec) | Option A: WAN_GW is the only upstream gateway, MGMT_DHCP is marked down (section 10.3) |
 | An LSA limit, set high | Present | EOS default `max-lsa 12000`; review in the Phase 2 hardening |
 | Scripted health checks | Phase 4 | Neighbour FULL, expected routes, OSPF on no other interface |
 | Key rotation | Runbook (later) | The DISA STIG flags keys older than 180 days |
@@ -310,7 +310,120 @@ Researched and approved on 30 Nov (decision 25). Status after the lab of 3 Dec.
 - **Sequence numbers: EOS and FRR read the rule differently.** With cryptographic authentication each packet carries a sequence number. EOS gives every packet sent in the same second the same number (212135 on four packets at 16:03:11). FRR's default is the strict check of RFC 7474 (`compatible rfc7474`, on by default in FRR's source): a number must be higher than the last one received, so FRR dropped all but the first packet of each burst. The 5-second retransmissions recovered them: FULL took about 15 s instead of milliseconds, and every later burst can cost 5 s. Decision (3 Dec): keep the strict check (better replay protection). To relax it: `ip ospf compatible rfc7474 disable` under vtnet2. FRR's log: confirmed in OPNsense's log: `ospf_check_hmac_sha bad sequence 212150 (expect > 212150), Router-ID: 10.19.64.89` at 16:03:26. The same message came back at 17:58 and 18:55, when core-sw's periodic LSA refreshes sent bursts too, so the delay recurs.
 - **Router ID picked automatically.** OPNsense's first 5 Hellos (14:53:08 to 14:53:49) carried router ID 192.168.122.184, its MGMT address, chosen by FRR before `ospf router-id 10.19.64.90` was in place. It exposed the management address in packets on LAN for 41 s. Set the router ID before OSPF starts on any interface.
 
-## 10. Configs
+## 10. WAN side and outbound NAT (Phase 2, topic 1)
+OPNsense's WAN is wired to a simulated ISP (isp-rtr) and an outside client (ext-host). USERS and GUEST reach this "Internet" through one LAN rule and one source NAT rule; nothing reaches HQ from it. WAN is OPNsense's only data default gateway (option A). Built and proven on 4 Dec (`docs/phase-notes/phase-2.md`, topic 1). Best-practice table approved on 4 Dec (decision 25), final status in section 10.6.
+
+### 10.1 Nodes and links
+| Node | Runs as | Addresses | Notes |
+|---|---|---|---|
+| isp-rtr | containerlab `linux`, `ghcr.io/hellt/network-multitool`, `network-mode: none` | eth1 203.0.113.1/30 (HQ WAN link, through `br-wan`), eth2 203.0.113.13/30 (ext-host link) | `net.ipv4.ip_forward=1`; `net.ipv4.conf.all.rp_filter=1` (strict reverse-path check, BCP 38). Connected routes only: no default route and no route to any private range (RFC 1918 §3) |
+| ext-host | containerlab `linux`, same image, `network-mode: none` | eth1 203.0.113.14/30, default via 203.0.113.13 | Plays any outside computer. Runs no web server (`netstat -tln`: nothing listening), so a TCP test to it ends with a reset |
+| br-wan | host bridge (`topology/bridges-up.sh`) | none | containerlab end `isp-rtr-eth1`; libvirt plugs OPNsense's vtnet1 into it |
+
+- All settings are `exec` lines in `topology/p1-enterprise.clab.yml`.
+- The design doc planned an FRR image for isp-rtr. network-multitool is used instead (4 Dec): isp-rtr only needs its connected /30s and Linux forwarding, in Phase 3 too.
+- 203.0.113.0/24 is a documentation range (RFC 5737, TEST-NET-3) used as the lab's Internet (IP plan section 6.6).
+
+### 10.2 OPNsense WAN interface
+| Item | Value |
+|---|---|
+| Identifier, device | `wan`, vtnet1 (MAC 52:54:00:1c:4e:0d) |
+| Address | 203.0.113.2/30, static |
+| IPv6 configuration type | None |
+| Block private networks | On |
+| Block bogon networks | Off (a gap, section 10.6) |
+| IPv4 gateway rules | `WAN_GW` |
+| Rules on WAN | None: default deny, logged |
+
+- OPNsense 26.7 field names: "IPv4 gateway rules" (formerly "IPv4 Upstream Gateway") only adds a reply-to policy on WAN's rules and the automatic and hybrid NAT rules on WAN. It does not choose the default route: the gateway's own Upstream flag and priority do (section 10.3).
+
+### 10.3 Gateways and the default route (option A)
+| Gateway | Interface | Address | Upstream | Priority | Status |
+|---|---|---|---|---|---|
+| `WAN_GW` | WAN | 203.0.113.1 (isp-rtr) | Yes | 10 | Active: the default route |
+| `MGMT_DHCP` | MGMT | 192.168.122.1 (libvirt) | No | 254 | **Mark Gateway as Down**: never a default |
+
+- Result: `netstat -rn -f inet` on OPNsense shows `default 203.0.113.1 … vtnet1`. OPNsense still advertises its default route (no `always`), so core-sw keeps `O E2 0.0.0.0/0` via 10.19.64.90.
+- Admin from the laptop still works: 192.168.122.0/24 is connected on MGMT, so the replies need no gateway.
+- **Fails closed.** A gateway that isn't upstream can still become the default when no upstream gateway is left. Marked down, MGMT_DHCP can't. Without WAN_GW, OPNsense has no default route and stops advertising it, and core-sw answers users itself with `Destination Net Unreachable` from 10.18.0.1. User traffic never leaves through MGMT (decision 16).
+- Cost of option A: OPNsense can't reach the real Internet. Firmware updates need a runbook step (the default through MGMT for the update, then back); time sync needs a source OPNsense can reach (section 12).
+
+### 10.4 LAN rules (egress)
+| Alias | Type | Content |
+|---|---|---|
+| `INET_CLIENTS` | Network(s) | 10.18.0.0/22 (USERS), 10.19.64.32/27 (GUEST) |
+| `PRIVATE_NETS` | Network(s) | 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 |
+| `WEB_PORTS` | Port(s) | 80, 443 |
+
+| Order | Rule (LAN, in, IPv4) | Description |
+|---|---|---|
+| 1 | Pass OSPF, source 10.19.64.89, destination `OSPF_DST` (section 9.4) | `OSPF from core-sw` |
+| 2 | Pass TCP, source `INET_CLIENTS`, destination **not** `PRIVATE_NETS`, ports `WEB_PORTS`, logged | `INET_CLIENTS to Internet: web` |
+| 3 | Pass ICMP echo request, source `INET_CLIENTS`, destination **not** `PRIVATE_NETS`, logged | `INET_CLIENTS to Internet: ping` |
+| (last) | Default deny, logged | |
+
+- "Not private" as the destination: these rules can never open MGMT (192.168.122.184), the DMZ or another internal zone. Each of those gets its own rule or nothing.
+- Only USERS and GUEST may go out. The server zone has no Internet access in the design.
+- Rules are checked on the interface where a packet **enters**: LAN's rules judge users' requests; the replies enter on WAN and pass through the state table, before any rule.
+
+### 10.5 Source (outbound) NAT
+| Item | Value |
+|---|---|
+| Mode | **Hybrid**: OPNsense's automatic rules + one manual rule |
+| Automatic rules (seen 4 Dec) | On WAN and on MGMT; sources: "LAN network" (10.19.64.88/30), loopback. **No HQ subnet** |
+| Manual rule | Interface WAN, IPv4, protocol any, source `INET_CLIENTS`, destination any, Translate Source IP = interface address (field left empty), source port any (rewritten), Static-port off, Endpoint Independent off, description `INET_CLIENTS out WAN` |
+
+- Why hybrid: automatic mode only translates the subnets on OPNsense's own interfaces. USERS and GUEST are behind core-sw, learned through OSPF, so automatic mode left them untranslated (proven, section 10.7, test 1).
+- The same alias in the LAN rules and the NAT rule: what may go out is exactly what gets translated.
+- OPNsense 26.7 names: Firewall → NAT → **Source NAT** (formerly Outbound NAT).
+- The automatic rules on MGMT exist because OPNsense still counts MGMT as an interface with a gateway. Harmless: no route sends data out through MGMT.
+
+### 10.6 Best-practice table: final status
+Approved on 4 Dec (decision 25). Status after the lab of 4 Dec.
+
+| Practice | Status | Notes |
+|---|---|---|
+| WAN default deny, drops logged | Done | No WAN rules; nmap from ext-host finds 22, 80, 443 filtered |
+| Block private networks on WAN | Done | Proven: a private source sent from isp-rtr was blocked by that rule (test 8). Changes the design doc, which said to untick it |
+| Block bogon networks on WAN | **Gap** | Test 7: turned on, ext-host's pings to 203.0.113.2 were blocked by the bogon rule, while user-pc1 → ext-host kept working (replies match the state table first). Off again: the lab's Internet, 203.0.113.0/24, is a bogon, and topic 2's visitors and Phase 3's VPN peers come from it. On a real WAN with public addresses: on |
+| Egress filtering on LAN (sources, destinations, services) | Done | Section 10.4 |
+| Admin GUI and SSH on MGMT only | Done | nmap from ext-host (test 4) |
+| isp-rtr: strict reverse-path check | Done | Test 1: the untranslated packets reached isp-rtr and got no reply |
+| isp-rtr routes no private range | Done | Test 5 |
+| One data default gateway (WAN), none through MGMT | Done | Section 10.3 |
+| Hybrid NAT with an explicit rule | Done | Section 10.5; proven by tests 1 and 2 |
+| Source-port rewriting kept (static port off) | Done | Capture: TCP port 33972 → 53739, ICMP identifier 5 → 46754 |
+| IPv6 None on WAN | Done | |
+| No management interface on isp-rtr and ext-host | Done | `network-mode: none` (decision 17) |
+| Snapshot and encrypted config backup first; `config.xml` never in the repo | Done | Snapshot `pre-p2-topic1`; backup kept outside the repo |
+| Gateway monitoring on WAN_GW | Present | Default; shown online |
+| Time sync from a reachable source | Topic 5 | Option A cut OPNsense off from Internet time servers |
+| Firmware updates under option A | Runbook (later) | Checked once on 4 Dec, before the change |
+
+### 10.7 Verification (4 Dec)
+user-pc1 had 10.18.3.161 (from DHCP).
+
+| # | Test | Must give | Result |
+|---|---|---|---|
+| 1 | Automatic NAT only: user-pc1 `ping -c 3 203.0.113.14`; capture on isp-rtr eth1 | No reply; the source is still 10.18.3.161 | As expected: 0/3; `10.18.3.161 > 203.0.113.14: ICMP echo request` three times, no reply |
+| 2 | Hybrid rule added: ping, then `curl http://203.0.113.14` | Replies; TCP gets through | 3/3 replies, `ttl=61`; curl: `Connection refused` (ext-host's reset came back through NAT) |
+| 3 | Captures on both sides at the same time | Inside address on LAN, WAN address outside | As expected (section 10.8) |
+| 4 | ext-host: `nmap -Pn -p 22,80,443 203.0.113.2` | All filtered | As expected |
+| 5 | ext-host: `ping -c 2 10.18.3.161` | `Destination Net Unreachable` from 203.0.113.13 | As expected |
+| 6 | `tcpdump -ni virbr0 net 10.18.0.0/15` while user-pc1 pings out | Nothing | As expected: nothing leaves through MGMT |
+| 7 | Block bogon networks on; ext-host and user-pc1 ping | ext-host blocked by the bogon rule; user-pc1 still works | As expected; turned off again |
+| 8 | isp-rtr: `ip addr add 10.255.255.1/32 dev eth1`, `ping -I 10.255.255.1 203.0.113.2` | Blocked by the private networks rule | As expected; the address was removed afterwards |
+
+- Test 8 runs from isp-rtr itself because its reverse-path check only looks at packets it receives. From ext-host, a faked private source dies at isp-rtr and never reaches OPNsense: two layers, two owners.
+- The OSPF neighbour came back FULL after the redeploy that added isp-rtr and ext-host.
+
+### 10.8 Findings from the captures (`captures/p2-nat-lan-side.pcap`, `captures/p2-nat-wan-side.pcap`)
+- **The same packets before and after NAT.** On core-sw Et4 the source is 10.18.3.161; on isp-rtr eth1 it is 203.0.113.2. The replies come back to 203.0.113.2 and leave OPNsense towards 10.18.3.161.
+- **TTL:** request 63 on LAN, 62 on WAN; reply 63 on WAN, 62 on LAN; user-pc1's ping shows 61. Each router lowers the TTL as it forwards; acc-sw1 and the laptop bridges don't.
+- **Ports and identifiers are rewritten:** the TCP source port 33972 became 53739; the ICMP echo identifier 5 became 46754. The state table maps them back.
+- **The IP ID is not changed** (35794 on both sides): an observer who sees both sides can match the inside and outside copies of a packet.
+
+## 11. Configs
 | Device | File |
 |---|---|
 | core-sw | `configs/core-sw/core-sw.cfg` |
@@ -318,6 +431,8 @@ Researched and approved on 30 Nov (decision 25). Status after the lab of 3 Dec.
 | acc-sw2 | `configs/acc-sw2/acc-sw2.cfg` |
 | srv-dns | `configs/srv-dns/dnsmasq.conf` (image: `images/srv-dns/Dockerfile`) |
 | OPNsense (FRR) | `configs/opnsense/frr.conf` (Manual config, section 9.3) |
+| OPNsense (everything else) | Not in the repo: `config.xml` holds password hashes and keys. Encrypted backups are kept outside the repo; the WAN, gateway, rule and NAT settings are recorded in section 10 |
+| isp-rtr, ext-host | `exec` lines in `topology/p1-enterprise.clab.yml` (section 10.1) |
 
 Switch configs are exported from the repo root with:
 ```bash
@@ -338,7 +453,7 @@ grep -rn "<OSPF_KEY>" configs/
 ```
 Whatever form EOS shows the key in (`0` in clear, `7` which can be reversed, or `8a` encrypted with AES-256-GCM), it is replaced. The real key is kept on the laptop only, in `~/.p1-ospf-key` (mode 600).
 
-## 11. Open items
+## 12. Open items
 - The native VLAN is still 1 (default) on all trunks. Hardening option: use an unused VLAN as the native VLAN on every trunk (to decide later).
 - BPDU Guard attack test: needs a tool that forges BPDUs; planned for Phase 4 (attack validation from guest-kali).
 - No backup root: if core-sw fails, the lowest MAC wins (acc-sw2). Option: give acc-sw2 priority 8192 as the planned backup root.
@@ -362,6 +477,11 @@ Whatever form EOS shows the key in (`0` in clear, `7` which can be reversed, or 
 - FRR's strict sequence-number check against EOS's repeated numbers (section 9.7): every burst of OSPF packets can cost up to 5 s. Revisit in Phase 2 if convergence time matters (`ip ospf compatible rfc7474 disable` on vtnet2).
 - Rogue OSPF router attack from guest-kali (fake LSAs, a faked source address): Phase 4 attack validation.
 - OSPF cost: set to 10 by hand on both ends; the platform defaults weren't read first.
-- Phase 2: one data default gateway on OPNsense (WAN), none through MGMT. Clashes with MGMT getting its gateway from libvirt by DHCP; decide when WAN is wired.
 - Phase 2: core-sw's static route to the server zone via the FortiGate goes into OSPF only through a route map that names the prefix.
 - How EOS stores the OSPF key in its config (in clear, type 7 or AES `8a`, which `?` offers): check, and encrypt it if possible (Phase 2 hardening).
+- OPNsense time sync: since option A (section 10.3) OPNsense can't reach Internet time servers. Phase 2 hardening (topic 5): a source on MGMT, for example the laptop as a time server.
+- OPNsense firmware updates under option A: a runbook step (make MGMT_DHCP the default for the update, then mark it down again).
+- Block bogon networks stays off while the lab's Internet is 203.0.113.0/24 (section 10.6).
+- The IP ID crosses NAT unchanged (section 10.8). Check whether OPNsense's normalization can randomize it, and whether it's worth it (Phase 2 hardening).
+- OPNsense's automatic NAT rules on MGMT (section 10.5): harmless today; revisit if MGMT ever gets a working gateway.
+- ext-host runs no web server: HTTP tests end with a reset. Topic 2's dmz-web provides a real web server; a listener on ext-host is optional.

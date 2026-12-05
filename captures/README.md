@@ -13,6 +13,8 @@ Open a file in Wireshark and follow the frame numbers or the display filters giv
 | `p1-dhcp-rogue-attack.pcap` | 29 Nov | core-sw Et2 (trunk) | A rogue DHCP server wins the race |
 | `p1-dhcp-rogue-blocked.pcap` | 29 Nov | core-sw Et2 (trunk) | The same attack after the ACL fix |
 | `p1-ospf-adjacency.pcap` | 3 Dec | core-sw Et4 (to OPNsense) | OSPF adjacency with HMAC-SHA-256; EOS vs FRR sequence numbers |
+| `p2-nat-lan-side.pcap` | 4 Dec | core-sw Et4 (to OPNsense's LAN) | Capture A: traffic before NAT (inside address) |
+| `p2-nat-wan-side.pcap` | 4 Dec | isp-rtr eth1 (to OPNsense's WAN) | Capture B: the same traffic after NAT (WAN address) |
 
 ## p1-8021q-trunk.pcap: the VLAN tag on a trunk (22 Nov 2026)
 
@@ -218,3 +220,35 @@ The proof is what's missing: no Offer, ACK or ARP from guest-kali (`eth.src == a
 - An authentication mismatch discards packets before OSPF reads them.
 
 **Interview version.** "I ran OSPF between an Arista switch and OPNsense with HMAC-SHA-256. The GUI only offered MD5, so I read the plugin's code, switched FRR to manual config and wrote the key chain myself. The capture proved the digests matched, and also showed something no show command did: EOS reuses one authentication sequence number within a second, FRR's strict RFC 7474 check drops the repeats, and the adjacency only came up thanks to retransmissions. I documented it as an interop finding and kept the strict check for replay protection."
+
+## p2-nat-lan-side.pcap and p2-nat-wan-side.pcap: the same traffic before and after NAT (4 Dec 2026)
+
+| | |
+|---|---|
+| Capture points | A: core-sw Et4 (`p2-nat-lan-side.pcap`); B: isp-rtr eth1 (`p2-nat-wan-side.pcap`). Started together |
+| Filter | `icmp or tcp port 80` |
+| Setup | OPNsense source NAT in hybrid mode with the rule `INET_CLIENTS` out WAN. user-pc1 had 10.18.3.161 (DHCP). ext-host 203.0.113.14 runs no web server. 8 packets in each file |
+| Question | What exactly does OPNsense change in a packet on its way out, and on the way back? |
+
+**What happened.** user-pc1 sent 3 pings and one `curl http://203.0.113.14`. Each packet appears once in each file: requests reach B 0.2–0.3 ms after A, replies reach A 0.1–0.3 ms after B (the time OPNsense takes to route and translate).
+
+**Evidence** (Wireshark: open both files side by side; frame numbers are the same in both)
+
+| Frames | Packet | Capture A (LAN side) | Capture B (WAN side) |
+|---|---|---|---|
+| 1, 3, 5 | Echo request | 10.18.3.161 → 203.0.113.14, TTL 63, identifier 5 | **203.0.113.2** → 203.0.113.14, TTL 62, identifier **46754** |
+| 2, 4, 6 | Echo reply | 203.0.113.14 → 10.18.3.161, TTL 62 | 203.0.113.14 → **203.0.113.2**, TTL 63 |
+| 7 | TCP SYN (curl) | 10.18.3.161 port 33972 → 203.0.113.14 port 80 | **203.0.113.2** port **53739** → 203.0.113.14 port 80 |
+| 8 | TCP RST, ACK | 203.0.113.14 port 80 → 10.18.3.161 port 33972 | 203.0.113.14 port 80 → 203.0.113.2 port 53739 |
+
+**Surprises**
+- **The ICMP identifier is rewritten** (5 → 46754), just like a TCP port: that's how the state table tells two pings apart.
+- **The IP ID is not:** frame 1 carries IP ID 35794 on both sides. Someone who sees both sides can match the inside and outside copies of a packet.
+- **The curl "failed" with a reset**, and that's a success for this test: ext-host has no web server, and its reset came back through NAT to the right user and port.
+
+**Rules**
+- NAT happens on the interface where the packet leaves (WAN): source address and port out, destination address and port back.
+- Each router lowers the TTL as it forwards: 64 → 63 (core-sw) → 62 (OPNsense) on the way out; 64 → 63 (isp-rtr) → 62 (OPNsense) → 61 (core-sw) on the way back.
+- The state table maps outside port or identifier → inside address and port.
+
+**Interview version.** "I captured both sides of the firewall at the same time. The pair showed exactly what source NAT changes: the source address, the TCP port and even the ICMP identifier on the way out, the destination on the way back. It also showed what it doesn't change: the IP ID, which still lets someone correlate the two sides. Before that, I proved why the NAT rule was needed: OPNsense's automatic mode only covered its own interfaces, so users behind the core switch left untranslated and the ISP router dropped them with a reverse-path check."

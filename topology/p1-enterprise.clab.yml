@@ -1,4 +1,4 @@
-# Project 1 lab: Phase 1, HQ switching
+# Project 1 lab: Phase 1 HQ + 2 WAN side
 name: p1-enterprise
 
 topology:
@@ -18,7 +18,7 @@ topology:
       image: ghcr.io/hellt/network-multitool
       network-mode: none
       exec:
-        - udhcpc -i eth1 -b 
+        - udhcpc -i eth1 -b
     guest-kali:
       kind: linux
       image: ghcr.io/hellt/network-multitool
@@ -50,6 +50,24 @@ topology:
         - ip route add default via 10.19.64.65  # gateway: core-sw Et3
     br-lan:
       kind: bridge
+    isp-rtr:
+      kind: linux
+      network-mode: none
+      image: ghcr.io/hellt/network-multitool
+      exec:
+        - sysctl -w net.ipv4.ip_forward=1
+        - sysctl -w net.ipv4.conf.all.rp_filter=1
+        - ip address add 203.0.113.1/30 dev eth1
+        - ip address add 203.0.113.13/30 dev eth2
+    ext-host:
+      kind: linux
+      image: ghcr.io/hellt/network-multitool
+      network-mode: none
+      exec:
+        - ip address add 203.0.113.14/30 dev eth1
+        - ip route add default via 203.0.113.13
+    br-wan:
+      kind: bridge
   links:
     - endpoints: ["core-sw:eth1", "acc-sw1:eth1"]    # link 1: trunk
     - endpoints: ["acc-sw1:eth3", "user-pc1:eth1"]   # link 4: access, VLAN 100
@@ -61,3 +79,5 @@ topology:
     - endpoints: ["srv-dns:eth1", "br-srv:srv-dns-eth1"]
     - endpoints: ["acc-sw2:eth4", "guest-pc1:eth1"]
     - endpoints: ["core-sw:eth4", "br-lan:core-sw-eth4"]
+    - endpoints: ["isp-rtr:eth1", "br-wan:isp-rtr-eth1"]
+    - endpoints: ["isp-rtr:eth2", "ext-host:eth1"]
